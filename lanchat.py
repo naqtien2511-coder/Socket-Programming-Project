@@ -329,11 +329,10 @@ class LANChatNode:
                     if payload is None:
                         break
                     text = payload.decode("utf-8", errors="replace")
-                    peer_name = sender
-
                     with self.state_lock:
-                        if sender not in self.active_sockets:
-                            self.active_sockets[sender] = conn
+                        if peer_name is None:
+                            self.active_sockets.setdefault(sender, conn)
+                        peer_name = sender
                         formatted = f"[{sender}] {text}"
                         self.chat_history.setdefault(sender, []).append(formatted)
                         is_current = (self.current_partner == sender)
@@ -369,13 +368,17 @@ class LANChatNode:
                 pass
             if peer_name and not is_file_connection:
                 with self.state_lock:
-                    if self.active_sockets.get(peer_name) is conn:
+                    is_active = self.active_sockets.get(peer_name) is conn
+                    was_current = is_active and self.current_partner == peer_name
+                    if is_active:
                         del self.active_sockets[peer_name]
-                    was_current = (self.current_partner == peer_name)
                     if was_current:
                         self.current_partner = None
-                if was_current and self.running:
-                    self.show_message(f"[*] {peer_name} closed the chat connection. Returned to main prompt.")
+                if is_active and self.running:
+                    message = f"[*] {peer_name} closed the chat connection."
+                    if was_current:
+                        message += " Returned to main prompt."
+                    self.show_message(message)
 
     def _receive_file_stream(self, conn, sender, filename, filesize):
         save_path = os.path.join(self.download_dir, filename)
@@ -572,7 +575,15 @@ class LANChatNode:
             elif cmd == "/leave":
                 with self.state_lock:
                     partner = self.current_partner
+                    sock = self.active_sockets.pop(partner, None)
                     self.current_partner = None
+                if sock is not None:
+                    self.send_framed_bye(sock, self.name)
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass  # The peer may already have disconnected.
+                    sock.close()
                 if partner:
                     self.show_message(f"[*] Left chat with {partner}.")
                 else:
@@ -599,7 +610,7 @@ class LANChatNode:
                     "  /chat <name|number>    Open a chat with the selected user (TCP connection)\n"
                     "  <any text>             Send a message to the current chat partner\n"
                     "  /send <file>           Send a file to the current chat partner\n"
-                    "  /leave                 Close the current chat view\n"
+                    "  /leave                 Close the current chat connection\n"
                     "  /status <online|away>  Change your status (sent via UDP)\n"
                     "  /help                  Show all commands\n"
                     "  /quit                  Exit the program"
